@@ -1,0 +1,5 @@
+{
+  "name": "NanoTune",
+  "description": "Lightweight music player and high-FPS word-by-word lyrics engine with adaptive cover theming and real-time audio FX rack.",
+  "requestFramePermissions": []
+}
