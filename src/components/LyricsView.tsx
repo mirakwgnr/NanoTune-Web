@@ -56,31 +56,33 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
     return parsed.lines.some((l) => l.words.length > 0);
   }, [parsed]);
 
+  const getPosRef = useRef(getPlaybackPosMs);
+  getPosRef.current = getPlaybackPosMs;
+
   // High-FPS animation loop for .ELRC word karaoke interpolation
   useEffect(() => {
+    if (!isPlaying || !hasElrcWords || editing) return;
     let rafId = 0;
     let active = true;
 
     const tick = () => {
       if (!active) return;
-      const pos = getPlaybackPosMs();
-      setSmoothPosMs(pos);
-      if (isPlaying && hasElrcWords && !editing) {
-        rafId = requestAnimationFrame(tick);
-      }
+      setSmoothPosMs(getPosRef.current());
+      rafId = requestAnimationFrame(tick);
     };
 
-    if (isPlaying && hasElrcWords && !editing) {
-      rafId = requestAnimationFrame(tick);
-    } else {
-      setSmoothPosMs(posMsSnapshot);
-    }
-
+    rafId = requestAnimationFrame(tick);
     return () => {
       active = false;
-      if (rafId) cancelAnimationFrame(rafId);
+      cancelAnimationFrame(rafId);
     };
-  }, [isPlaying, hasElrcWords, editing, posMsSnapshot, fxSpeed, getPlaybackPosMs]);
+  }, [isPlaying, hasElrcWords, editing, fxSpeed]);
+
+  useEffect(() => {
+    if (!isPlaying || !hasElrcWords || editing) {
+      setSmoothPosMs(posMsSnapshot);
+    }
+  }, [posMsSnapshot, isPlaying, hasElrcWords, editing]);
 
   const effectivePosMs = isPlaying && hasElrcWords ? smoothPosMs : posMsSnapshot;
 

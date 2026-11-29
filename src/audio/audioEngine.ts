@@ -13,13 +13,17 @@ class NanoTuneFXProcessor extends AudioWorkletProcessor {
     this.playing = false;
     this.ended = false;
 
+    // Smooth clickless envelope (~14ms ramp)
+    this.ampEnv = 0.0;
+    this.targetEnv = 0.0;
+    this.envStep = 1.0 / Math.max(64, sampleRate * 0.014);
+
     this.speed = 1.0;
     this.pitch = 0.0;
     this.linkPitch = true;
 
     this.sSpeed = 1.0;
     this.sPitch = 0.0;
-    this.prevStep = 1.0;
 
     // Granular overlap-add state for independent speed & pitch
     this.BLOCK = 1024;
@@ -33,7 +37,8 @@ class NanoTuneFXProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < this.BLOCK; i++) {
       this.hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (this.BLOCK - 1)));
     }
-    this.tickCounter = 0;
+    this.samplesSincePos = 0;
+    this.posIntervalSamples = Math.max(256, Math.round(sampleRate * 0.05));
 
     this.port.onmessage = (e) => {
       const msg = e.data;
@@ -45,19 +50,30 @@ class NanoTuneFXProcessor extends AudioWorkletProcessor {
         this.cursor = Math.max(0, Math.min(this.totalFrames, (msg.startMs / 1000) * this.sampleRateIn));
         this.playedFrames = this.cursor;
         this.playing = Boolean(msg.playing);
+        this.ampEnv = 0.0;
+        this.targetEnv = this.playing ? 1.0 : 0.0;
         this.ended = false;
         this.blockReadPos = this.BLOCK;
         this.grainTailL.fill(0);
         this.grainTailR.fill(0);
+        this.samplesSincePos = 0;
       } else if (msg.type === 'play') {
-        this.playing = true;
+        if (this.pcmL && !this.ended) {
+          this.playing = true;
+          this.targetEnv = 1.0;
+        }
       } else if (msg.type === 'pause') {
-        this.playing = false;
+        this.targetEnv = 0.0;
+      } else if (msg.type === 'stop') {
+        this.targetEnv = 0.0;
+        this.ended = false;
       } else if (msg.type === 'seek') {
         if (this.pcmL) {
           this.cursor = Math.max(0, Math.min(this.totalFrames, (msg.ms / 1000) * this.sampleRateIn));
           this.playedFrames = this.cursor;
           this.ended = false;
+          this.ampEnv = 0.0;
+          this.targetEnv = this.playing ? 1.0 : 0.0;
           this.blockReadPos = this.BLOCK;
           this.grainTailL.fill(0);
           this.grainTailR.fill(0);
@@ -114,12 +130,21 @@ class NanoTuneFXProcessor extends AudioWorkletProcessor {
     this.blockReadPos = 0;
   }
 
+  stepEnv() {
+    if (this.ampEnv < this.targetEnv) {
+      this.ampEnv = Math.min(this.targetEnv, this.ampEnv + this.envStep);
+    } else if (this.ampEnv > this.targetEnv) {
+      this.ampEnv = Math.max(this.targetEnv, this.ampEnv - this.envStep);
+    }
+    return this.ampEnv;
+  }
+
   process(_inputs, outputs) {
     const out = outputs[0];
     const outL = out[0];
     const outR = out[1] || out[0];
 
-    if (!this.playing || !this.pcmL || this.ended) {
+    if ((!this.playing && this.ampEnv <= 0.0001) || !this.pcmL || this.ended) {
       outL.fill(0);
       if (outR !== outL) outR.fill(0);
       return true;
@@ -140,11 +165,20 @@ class NanoTuneFXProcessor extends AudioWorkletProcessor {
           if (outR !== outL) outR.fill(0, i);
           this.ended = true;
           this.playing = false;
+          this.ampEnv = 0.0;
+          this.targetEnv = 0.0;
           this.port.postMessage({ type: 'ended' });
           break;
         }
-        outL[i] = this.sampleAt(this.pcmL, this.cursor);
-        outR[i] = this.sampleAt(this.pcmR, this.cursor);
+        const env = this.stepEnv();
+        if (this.targetEnv === 0.0 && env <= 0.0001) {
+          outL.fill(0, i);
+          if (outR !== outL) outR.fill(0, i);
+          this.playing = false;
+          break;
+        }
+        outL[i] = this.sampleAt(this.pcmL, this.cursor) * env;
+        outR[i] = this.sampleAt(this.pcmR, this.cursor) * env;
         this.cursor += step;
         this.playedFrames += step;
       }
@@ -156,20 +190,30 @@ class NanoTuneFXProcessor extends AudioWorkletProcessor {
           if (outR !== outL) outR.fill(0, i);
           this.ended = true;
           this.playing = false;
+          this.ampEnv = 0.0;
+          this.targetEnv = 0.0;
           this.port.postMessage({ type: 'ended' });
+          break;
+        }
+        const env = this.stepEnv();
+        if (this.targetEnv === 0.0 && env <= 0.0001) {
+          outL.fill(0, i);
+          if (outR !== outL) outR.fill(0, i);
+          this.playing = false;
           break;
         }
         if (this.blockReadPos >= this.BLOCK) {
           this.renderGranularBlock();
         }
-        outL[i] = this.blockOutL[this.blockReadPos];
-        outR[i] = this.blockOutR[this.blockReadPos];
+        outL[i] = this.blockOutL[this.blockReadPos] * env;
+        outR[i] = this.blockOutR[this.blockReadPos] * env;
         this.blockReadPos++;
       }
     }
 
-    this.tickCounter++;
-    if (this.tickCounter % 8 === 0 && this.sampleRateIn > 0) {
+    this.samplesSincePos += outL.length;
+    if (this.playing && this.samplesSincePos >= this.posIntervalSamples && this.sampleRateIn > 0) {
+      this.samplesSincePos = 0;
       this.port.postMessage({
         type: 'pos',
         ms: Math.round((this.playedFrames / this.sampleRateIn) * 1000),
@@ -194,7 +238,7 @@ function createSoftClipCurve(): Float32Array<ArrayBuffer> {
 
 function createHallImpulse(ctx: AudioContext): AudioBuffer {
   const sr = ctx.sampleRate;
-  const len = Math.floor(sr * 0.84); // ~36 blocks at 44.1kHz
+  const len = Math.floor(sr * 0.84);
   const buf = ctx.createBuffer(2, len, sr);
   for (let ch = 0; ch < 2; ch++) {
     const data = buf.getChannelData(ch);
@@ -203,8 +247,7 @@ function createHallImpulse(ctx: AudioContext): AudioBuffer {
       const t = i / sr;
       const env = Math.exp(-t * 3.8);
       const fadeIn = Math.min(1.0, t / 0.025);
-      const white = (Math.random() * 2 - 1);
-      // 1-pole smooth lowpass to mimic NanoTune's 3-pass smoothing
+      const white = Math.random() * 2 - 1;
       prev = 0.55 * white + 0.45 * prev;
       data[i] = prev * env * fadeIn * 0.42;
     }
@@ -235,8 +278,12 @@ export class NanoTuneAudioEngine {
   private fallbackStartCtxTime = 0;
   private fallbackStartOffsetSec = 0;
 
+  // Small LRU decode cache (up to 3 tracks) for instant prev/next replay
+  private bufferCache = new Map<string, AudioBuffer>();
+
   private isPlaying = false;
   private currentPosMs = 0;
+  private lastPosPerfMs = 0;
   private durationMs = 0;
   private volume = 0.85;
   private fx: FXSettings = {
@@ -266,7 +313,9 @@ export class NanoTuneAudioEngine {
 
   private async ensureContext(): Promise<AudioContext> {
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
       this.buildDspChain(this.ctx);
     }
@@ -289,9 +338,12 @@ export class NanoTuneAudioEngine {
             const msg = e.data;
             if (msg.type === 'pos') {
               this.currentPosMs = Math.min(this.durationMs || msg.ms, msg.ms);
+              this.lastPosPerfMs = performance.now();
               this.onPosCallback?.(this.currentPosMs);
             } else if (msg.type === 'ended') {
               this.isPlaying = false;
+              this.currentPosMs = this.durationMs;
+              this.lastPosPerfMs = performance.now();
               this.onStateCallback?.(false);
               this.onEndedCallback?.();
             }
@@ -365,33 +417,28 @@ export class NanoTuneAudioEngine {
         linkPitch: this.fx.linkPitch,
       });
     } else if (this.fallbackSource) {
-      const rate = this.fx.linkPitch
-        ? this.fx.speed
-        : this.fx.speed;
-      this.fallbackSource.playbackRate.value = rate;
-      if (!this.fx.linkPitch) {
-        this.fallbackSource.detune.value = this.fx.pitch * 100;
-      } else {
-        this.fallbackSource.detune.value = 0;
-      }
+      this.fallbackSource.playbackRate.value = this.fx.speed;
+      this.fallbackSource.detune.value = this.fx.linkPitch ? 0 : this.fx.pitch * 100;
     }
     this.applyDspParams();
   }
 
   private applyDspParams() {
-    if (!this.ctx || !this.bassFilter || !this.headroomGain || !this.dryGain || !this.wetGain || !this.lofiFilter) {
+    if (
+      !this.ctx ||
+      !this.bassFilter ||
+      !this.headroomGain ||
+      !this.dryGain ||
+      !this.wetGain ||
+      !this.lofiFilter
+    ) {
       return;
     }
     const now = this.ctx.currentTime;
-    // 155Hz warm bass boost + headroom compensation
     this.bassFilter.gain.setTargetAtTime(this.fx.bass * 12.5, now, 0.02);
     this.headroomGain.gain.setTargetAtTime(1.0 - 0.18 * this.fx.bass, now, 0.02);
-
-    // Hall reverb dry/wet
     this.dryGain.gain.setTargetAtTime(1.0 - 0.12 * this.fx.reverb, now, 0.02);
     this.wetGain.gain.setTargetAtTime(this.fx.reverb * 0.72, now, 0.02);
-
-    // 1400 Hz Lo-Fi Muffle
     const targetFreq = this.fx.lofi ? 1400 : 21000;
     this.lofiFilter.frequency.setTargetAtTime(targetFreq, now, 0.03);
   }
@@ -443,6 +490,7 @@ export class NanoTuneAudioEngine {
       }
     };
     this.fallbackStartCtxTime = this.ctx.currentTime;
+    this.lastPosPerfMs = performance.now();
     src.start(0, this.fallbackStartOffsetSec);
     this.fallbackSource = src;
     this.isPlaying = true;
@@ -451,47 +499,94 @@ export class NanoTuneAudioEngine {
     this.fallbackTimer = window.setInterval(() => {
       if (!this.ctx || !this.isPlaying) return;
       const elapsed = (this.ctx.currentTime - this.fallbackStartCtxTime) * this.fx.speed;
-      this.currentPosMs = Math.min(this.durationMs, Math.round((this.fallbackStartOffsetSec + elapsed) * 1000));
+      this.currentPosMs = Math.min(
+        this.durationMs,
+        Math.round((this.fallbackStartOffsetSec + elapsed) * 1000),
+      );
+      this.lastPosPerfMs = performance.now();
       this.onPosCallback?.(this.currentPosMs);
     }, 50);
   }
 
+  private cacheBuffer(url: string, buf: AudioBuffer) {
+    if (this.bufferCache.has(url)) {
+      this.bufferCache.delete(url);
+    }
+    this.bufferCache.set(url, buf);
+    if (this.bufferCache.size > 3) {
+      const oldestKey = this.bufferCache.keys().next().value;
+      if (oldestKey) this.bufferCache.delete(oldestKey);
+    }
+  }
+
+  public clearCache() {
+    this.stopFallbackSource();
+    if (this.workletReady && this.workletNode) {
+      this.workletNode.port.postMessage({ type: 'stop' });
+    }
+    this.isPlaying = false;
+    this.decodedBuffer = null;
+    this.currentPosMs = 0;
+    this.durationMs = 0;
+    this.bufferCache.clear();
+    this.onStateCallback?.(false);
+  }
+
   public async loadAndPlay(audioUrl: string, startPlaying: boolean = true): Promise<number> {
     const gen = ++this.loadGen;
+    // Immediately stop any currently playing audio cleanly before decoding next track
     this.stopFallbackSource();
+    if (this.workletReady && this.workletNode) {
+      this.workletNode.port.postMessage({ type: 'stop' });
+    }
+    this.isPlaying = false;
     this.currentPosMs = 0;
+    this.lastPosPerfMs = performance.now();
+    this.onStateCallback?.(false);
 
     const ctx = await this.ensureContext();
     if (gen !== this.loadGen) return 0;
 
-    const resp = await fetch(audioUrl);
-    const arrayBuf = await resp.arrayBuffer();
-    if (gen !== this.loadGen) return 0;
+    let audioBuf = this.bufferCache.get(audioUrl);
+    if (!audioBuf) {
+      const resp = await fetch(audioUrl);
+      const arrayBuf = await resp.arrayBuffer();
+      if (gen !== this.loadGen) return 0;
 
-    const audioBuf = await ctx.decodeAudioData(arrayBuf);
-    if (gen !== this.loadGen) return 0;
+      audioBuf = await ctx.decodeAudioData(arrayBuf);
+      if (gen !== this.loadGen) return 0;
+      this.cacheBuffer(audioUrl, audioBuf);
+    }
 
     this.decodedBuffer = audioBuf;
     this.durationMs = Math.round(audioBuf.duration * 1000);
 
     if (this.workletReady && this.workletNode) {
       const left = audioBuf.getChannelData(0).slice();
-      const right = (audioBuf.numberOfChannels > 1 ? audioBuf.getChannelData(1) : audioBuf.getChannelData(0)).slice();
+      const right = (
+        audioBuf.numberOfChannels > 1 ? audioBuf.getChannelData(1) : audioBuf.getChannelData(0)
+      ).slice();
+
       this.workletNode.port.postMessage({
         type: 'params',
         speed: this.fx.speed,
         pitch: this.fx.pitch,
         linkPitch: this.fx.linkPitch,
       });
-      this.workletNode.port.postMessage({
-        type: 'load',
-        left,
-        right,
-        sampleRate: audioBuf.sampleRate,
-        startMs: 0,
-        playing: startPlaying,
-      });
+      // Transfer buffers for zero-copy instant handoff to audio thread
+      this.workletNode.port.postMessage(
+        {
+          type: 'load',
+          left,
+          right,
+          sampleRate: audioBuf.sampleRate,
+          startMs: 0,
+          playing: startPlaying,
+        },
+        [left.buffer, right.buffer],
+      );
       this.isPlaying = startPlaying;
+      this.lastPosPerfMs = performance.now();
       this.onStateCallback?.(startPlaying);
     } else {
       this.startFallbackFromMs(0, startPlaying);
@@ -506,6 +601,7 @@ export class NanoTuneAudioEngine {
     if (this.workletReady && this.workletNode) {
       this.workletNode.port.postMessage({ type: 'play' });
       this.isPlaying = true;
+      this.lastPosPerfMs = performance.now();
       this.onStateCallback?.(true);
     } else {
       this.startFallbackFromMs(this.currentPosMs, true);
@@ -513,22 +609,22 @@ export class NanoTuneAudioEngine {
   }
 
   public pause() {
+    if (!this.isPlaying) return;
+    this.currentPosMs = this.getPositionMs();
+    this.isPlaying = false;
+    this.onStateCallback?.(false);
+
     if (this.workletReady && this.workletNode) {
       this.workletNode.port.postMessage({ type: 'pause' });
-      this.isPlaying = false;
-      this.onStateCallback?.(false);
-    } else if (this.ctx && this.isPlaying) {
-      const elapsed = (this.ctx.currentTime - this.fallbackStartCtxTime) * this.fx.speed;
-      this.currentPosMs = Math.min(this.durationMs, Math.round((this.fallbackStartOffsetSec + elapsed) * 1000));
+    } else if (this.ctx) {
       this.stopFallbackSource();
-      this.isPlaying = false;
-      this.onStateCallback?.(false);
     }
   }
 
   public seekMs(ms: number) {
     const clamped = Math.max(0, Math.min(this.durationMs, ms));
     this.currentPosMs = clamped;
+    this.lastPosPerfMs = performance.now();
     this.onPosCallback?.(clamped);
     if (this.workletReady && this.workletNode) {
       this.workletNode.port.postMessage({ type: 'seek', ms: clamped });
@@ -538,10 +634,19 @@ export class NanoTuneAudioEngine {
   }
 
   public getPositionMs(): number {
-    return this.currentPosMs;
+    if (!this.isPlaying || !this.lastPosPerfMs) {
+      return this.currentPosMs;
+    }
+    // Smooth 60fps interpolation between 50ms worklet ticks for crisp .ELRC lyrics
+    const dt = Math.max(0, performance.now() - this.lastPosPerfMs) * this.fx.speed;
+    return Math.min(this.durationMs || this.currentPosMs + dt, this.currentPosMs + dt);
   }
 
   public getIsPlaying(): boolean {
     return this.isPlaying;
+  }
+
+  public hasLoadedBuffer(): boolean {
+    return this.decodedBuffer !== null;
   }
 }

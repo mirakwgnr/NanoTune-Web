@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { RepeatMode, Track } from '../types';
 import { formatMs, hexToRgb } from '../utils/textAndFormat';
 import { VectorIcon } from './Icons';
+import { NtSlider } from './NtSlider';
 
 interface PlayerBarProps {
   track: Track | null;
@@ -121,20 +122,17 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
 
         <div className="pb-seek-row">
           <span className="pb-time">{formatMs(displayPos)}</span>
-          <input
-            type="range"
+          <NtSlider
             className="seek-slider"
             min={0}
             max={maxDur}
             value={Math.min(maxDur, displayPos)}
             disabled={!track}
-            onChange={(e) => {
-              const v = Number(e.target.value);
+            onChange={(v) => {
               setDraggingPos(v);
               onSeekMs(v);
             }}
-            onMouseUp={() => setDraggingPos(null)}
-            onTouchEnd={() => setDraggingPos(null)}
+            onDragEnd={() => setDraggingPos(null)}
           />
           <span className="pb-time pb-time-tot">{formatMs(durationMs)}</span>
         </div>
@@ -159,13 +157,15 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({
           <VectorIcon name={volume === 0 ? 'mute' : 'volume'} color="#B4C2C0" size={17} />
         </button>
 
-        <input
-          type="range"
+        <NtSlider
           className="vol-slider"
           min={0}
           max={100}
           value={Math.round(volume * 100)}
-          onChange={(e) => onVolumeChange(Number(e.target.value) / 100)}
+          defaultValue={85}
+          wheelStep={5}
+          title="Volume (Scroll wheel to adjust • Double-click to reset)"
+          onChange={(v) => onVolumeChange(v / 100)}
         />
       </div>
     </div>

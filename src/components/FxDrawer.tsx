@@ -1,5 +1,6 @@
 import React from 'react';
 import { FXSettings } from '../types';
+import { NtSlider } from './NtSlider';
 
 interface FxDrawerProps {
   visible: boolean;
@@ -22,12 +23,29 @@ export const FxDrawer: React.FC<FxDrawerProps> = ({ visible, fx, onChange }) => 
     }
   };
 
+  const linkedPitch = Math.max(-6.0, Math.min(6.0, 12 * Math.log2(Math.max(0.5, fx.speed))));
+  const shownPitch = fx.linkPitch ? linkedPitch : fx.pitch;
+  const near = (a: number, b: number) => Math.abs(a - b) < 0.015;
+
+  const isNormal =
+    near(fx.speed, 1.0) &&
+    (!fx.linkPitch ? near(fx.pitch, 0.0) : true) &&
+    near(fx.bass, 0.0) &&
+    near(fx.reverb, 0.0);
+  const isSlowedReverb = near(fx.speed, 0.84) && near(fx.reverb, 0.70) && near(fx.bass, 0.0) && fx.linkPitch;
+  const isWarmBass = near(fx.speed, 1.0) && near(fx.bass, 0.65) && near(fx.reverb, 0.0) && fx.linkPitch;
+  const isNightcore = near(fx.speed, 1.18) && near(fx.reverb, 0.30) && near(fx.bass, 0.0) && fx.linkPitch;
+
   return (
     <div className="fx-drawer">
       <div className="fx-top-row">
         <span className="accent-tag">AUDIO FX  •  SLOWED + REVERB / SPEED / PITCH / BASS / LO-FI</span>
         <div className="fx-presets-row">
-          <button type="button" className="secondary-btn" onClick={() => applyPreset('normal')}>
+          <button
+            type="button"
+            className={`secondary-btn ${isNormal ? 'is-active-preset' : ''}`}
+            onClick={() => applyPreset('normal')}
+          >
             Normal
           </button>
           <button
@@ -37,13 +55,25 @@ export const FxDrawer: React.FC<FxDrawerProps> = ({ visible, fx, onChange }) => 
           >
             Lo-Fi Muffle
           </button>
-          <button type="button" className="secondary-btn" onClick={() => applyPreset('slowed_reverb')}>
+          <button
+            type="button"
+            className={`secondary-btn ${isSlowedReverb ? 'is-active-preset' : ''}`}
+            onClick={() => applyPreset('slowed_reverb')}
+          >
             Slowed + Reverb
           </button>
-          <button type="button" className="secondary-btn" onClick={() => applyPreset('bass')}>
+          <button
+            type="button"
+            className={`secondary-btn ${isWarmBass ? 'is-active-preset' : ''}`}
+            onClick={() => applyPreset('bass')}
+          >
             Warm Bass
           </button>
-          <button type="button" className="secondary-btn" onClick={() => applyPreset('nightcore')}>
+          <button
+            type="button"
+            className={`secondary-btn ${isNightcore ? 'is-active-preset' : ''}`}
+            onClick={() => applyPreset('nightcore')}
+          >
             Sped Up
           </button>
         </div>
@@ -52,51 +82,65 @@ export const FxDrawer: React.FC<FxDrawerProps> = ({ visible, fx, onChange }) => 
       <div className="fx-sliders-grid">
         <div className="fx-slider-item">
           <label>Speed</label>
-          <input
-            type="range"
+          <NtSlider
             min={60}
             max={140}
             value={Math.round(fx.speed * 100)}
-            onChange={(e) => onChange({ ...fx, speed: Number(e.target.value) / 100 })}
+            defaultValue={100}
+            wheelStep={2}
+            centerNotchPct={50}
+            title="Speed (Scroll wheel to adjust • Double-click to reset to 1.00x)"
+            onChange={(v) => onChange({ ...fx, speed: v / 100 })}
           />
           <span className="fx-val">{fx.speed.toFixed(2)}x</span>
         </div>
 
         <div className="fx-slider-item">
           <label>Pitch</label>
-          <input
-            type="range"
+          <NtSlider
             min={-60}
             max={60}
             disabled={fx.linkPitch}
-            value={Math.round(fx.pitch * 10)}
-            onChange={(e) => onChange({ ...fx, pitch: Number(e.target.value) / 10 })}
+            value={Math.round(shownPitch * 10)}
+            defaultValue={0}
+            wheelStep={5}
+            centerNotchPct={50}
+            title={
+              fx.linkPitch
+                ? 'Pitch follows Speed while linked (uncheck below for independent pitch)'
+                : 'Pitch (Scroll wheel to adjust • Double-click to reset to 0.0 st)'
+            }
+            onChange={(v) => onChange({ ...fx, pitch: v / 10 })}
           />
           <span className={`fx-val ${fx.linkPitch ? 'is-disabled' : ''}`}>
-            {fx.pitch >= 0 ? `+${fx.pitch.toFixed(1)}` : fx.pitch.toFixed(1)} st
+            {shownPitch >= 0 ? `+${shownPitch.toFixed(1)}` : shownPitch.toFixed(1)} st
           </span>
         </div>
 
         <div className="fx-slider-item">
           <label>Bass Boost</label>
-          <input
-            type="range"
+          <NtSlider
             min={0}
             max={100}
             value={Math.round(fx.bass * 100)}
-            onChange={(e) => onChange({ ...fx, bass: Number(e.target.value) / 100 })}
+            defaultValue={0}
+            wheelStep={5}
+            title="Bass Boost (Scroll wheel to adjust • Double-click to reset to 0%)"
+            onChange={(v) => onChange({ ...fx, bass: v / 100 })}
           />
           <span className="fx-val">{Math.round(fx.bass * 100)}%</span>
         </div>
 
         <div className="fx-slider-item">
           <label>Reverb</label>
-          <input
-            type="range"
+          <NtSlider
             min={0}
             max={100}
             value={Math.round(fx.reverb * 100)}
-            onChange={(e) => onChange({ ...fx, reverb: Number(e.target.value) / 100 })}
+            defaultValue={0}
+            wheelStep={5}
+            title="Hall Reverb (Scroll wheel to adjust • Double-click to reset to 0%)"
+            onChange={(v) => onChange({ ...fx, reverb: v / 100 })}
           />
           <span className="fx-val">{Math.round(fx.reverb * 100)}%</span>
         </div>

@@ -28,13 +28,15 @@ import {
   extractThemeColorsFromUrl,
 } from './utils/colorExtractor';
 import { AUDIO_EXTENSIONS, LYRIC_EXTENSIONS, parseAudioFileToTrack } from './utils/metadataParser';
+import { updateDynamicFavicon } from './utils/favicon';
 import { NanoTuneAudioEngine } from './audio/audioEngine';
 import { MarioStarIcon, VectorIcon, VectorIconName } from './components/Icons';
 import { LyricsView } from './components/LyricsView';
 import { FxDrawer } from './components/FxDrawer';
 import { PlayerBar } from './components/PlayerBar';
+import { NtSlider } from './components/NtSlider';
 
-const SETTINGS_STORAGE_KEY = 'nanotune_web_settings_v1';
+const SETTINGS_STORAGE_KEY = 'nanotune_web_settings_v2';
 
 function loadSavedSettings(): AppSettings {
   try {
@@ -46,8 +48,8 @@ function loadSavedSettings(): AppSettings {
         alwaysBlurBg: parsed.alwaysBlurBg ?? true,
         animateBlurBg: parsed.animateBlurBg ?? true,
         fontIndex: Number.isFinite(parsed.fontIndex) ? parsed.fontIndex : 0,
-        blurRadius: Number.isFinite(parsed.blurRadius) ? parsed.blurRadius : 34,
-        lyricFontSize: Number.isFinite(parsed.lyricFontSize) ? parsed.lyricFontSize : 19,
+        blurRadius: Number.isFinite(parsed.blurRadius) ? parsed.blurRadius : 20,
+        lyricFontSize: Number.isFinite(parsed.lyricFontSize) ? parsed.lyricFontSize : 28,
       };
     }
   } catch {
@@ -58,8 +60,8 @@ function loadSavedSettings(): AppSettings {
     alwaysBlurBg: true,
     animateBlurBg: true,
     fontIndex: 0,
-    blurRadius: 34,
-    lyricFontSize: 19,
+    blurRadius: 20,
+    lyricFontSize: 28,
   };
 }
 
@@ -168,9 +170,14 @@ export function App() {
     root.style.setProperty('--font-family', preset.cssFamily);
   }, [accent1, accent2, settings.fontIndex]);
 
-  const fallbackCover = useMemo(() => buildFallbackCoverDataUrl(accent1), [accent1]);
+  useEffect(() => {
+    updateDynamicFavicon(accent1);
+  }, [accent1]);
 
-  // Compute multi-cover collages for albums (1, 2 diagonal, 3 strips, 4 grid)
+  const fallbackCover = useMemo(() => buildFallbackCoverDataUrl(accent1), [accent1]);
+  const collageCacheRef = useRef<Map<string, { sig: string; url: string }>>(new Map());
+
+  // Compute multi-cover collages for albums (1, 2 diagonal, 3 strips, 4 grid) with signature memoization
   useEffect(() => {
     let cancelled = false;
     const grouped = new Map<string, Track[]>();
@@ -196,11 +203,29 @@ export function App() {
           if (uniqueUrls.length >= 4) break;
         }
         if (uniqueUrls.length > 0) {
-          nextCollages[key] = await composeAlbumCoverCollage(uniqueUrls, 220);
+          const sig = uniqueUrls.join('|');
+          const cached = collageCacheRef.current.get(key);
+          if (cached && cached.sig === sig) {
+            nextCollages[key] = cached.url;
+          } else {
+            const url = await composeAlbumCoverCollage(uniqueUrls, 220);
+            collageCacheRef.current.set(key, { sig, url });
+            nextCollages[key] = url;
+          }
         }
       }
       if (!cancelled) {
-        setAlbumCollages(nextCollages);
+        setAlbumCollages((prev) => {
+          const prevKeys = Object.keys(prev);
+          const nextKeys = Object.keys(nextCollages);
+          if (
+            prevKeys.length === nextKeys.length &&
+            nextKeys.every((k) => prev[k] === nextCollages[k])
+          ) {
+            return prev;
+          }
+          return nextCollages;
+        });
       }
     })();
 
@@ -352,7 +377,9 @@ export function App() {
         const dur = await engineRef.current!.loadAndPlay(tr.audioUrl, autoPlay);
         if (dur > 0) {
           setDurationMs(dur);
-          setAllTracks((prev) => prev.map((item) => (item.id === tr.id ? { ...item, durationMs: dur } : item)));
+          if (Math.abs((tr.durationMs || 0) - dur) > 500) {
+            setAllTracks((prev) => prev.map((item) => (item.id === tr.id ? { ...item, durationMs: dur } : item)));
+          }
         }
       } catch (err) {
         showToast(`Could not decode "${tr.displayTitle}": ${(err as Error).message || 'Unsupported codec'}`);
@@ -419,7 +446,7 @@ export function App() {
     }
     if (engine.getIsPlaying()) {
       engine.pause();
-    } else if (posMs === 0 && !engine.getPositionMs() && !isPlaying) {
+    } else if (!engine.hasLoadedBuffer()) {
       await loadAndPlayIndex(
         Math.max(0, tracks.findIndex((t) => t.id === activeTrack.id)),
         true,
@@ -427,24 +454,29 @@ export function App() {
     } else {
       await engine.play();
     }
-  }, [activeTrack, tracks, posMs, isPlaying, loadAndPlayIndex]);
+  }, [activeTrack, tracks, loadAndPlayIndex]);
 
-  // Wire audio engine callbacks
+  // Stable refs prevent listener/MediaSession teardown during playback
+  const callbacksRef = useRef({ togglePlayPause, playNext, playPrevious, repeatMode });
+  callbacksRef.current = { togglePlayPause, playNext, playPrevious, repeatMode };
+
+  // Wire audio engine callbacks once
   useEffect(() => {
     const engine = engineRef.current!;
     engine.setCallbacks({
       onPosition: (ms) => setPosMs(ms),
       onStateChange: (playing) => setIsPlaying(playing),
       onEnded: () => {
-        if (repeatMode === 'one') {
+        const { repeatMode: rm, playNext: nextFn } = callbacksRef.current;
+        if (rm === 'one') {
           engine.seekMs(0);
           engine.play();
         } else {
-          playNext();
+          nextFn();
         }
       },
     });
-  }, [repeatMode, playNext]);
+  }, []);
 
   // Sync FX & Volume to engine
   useEffect(() => {
@@ -464,11 +496,11 @@ export function App() {
       album: activeTrack.album,
       artwork: activeTrack.coverUrl ? [{ src: activeTrack.coverUrl, sizes: '300x300', type: 'image/png' }] : [],
     });
-    navigator.mediaSession.setActionHandler('play', () => togglePlayPause());
-    navigator.mediaSession.setActionHandler('pause', () => togglePlayPause());
-    navigator.mediaSession.setActionHandler('previoustrack', () => playPrevious());
-    navigator.mediaSession.setActionHandler('nexttrack', () => playNext());
-  }, [activeTrack, togglePlayPause, playPrevious, playNext]);
+    navigator.mediaSession.setActionHandler('play', () => callbacksRef.current.togglePlayPause());
+    navigator.mediaSession.setActionHandler('pause', () => callbacksRef.current.togglePlayPause());
+    navigator.mediaSession.setActionHandler('previoustrack', () => callbacksRef.current.playPrevious());
+    navigator.mediaSession.setActionHandler('nexttrack', () => callbacksRef.current.playNext());
+  }, [activeTrack]);
 
   // Global keyboard shortcuts (Space = Play/Pause, F11 = Fullscreen, Escape = Blur search)
   useEffect(() => {
@@ -485,7 +517,7 @@ export function App() {
 
       if (e.code === 'Space' && !e.ctrlKey && !e.altKey && !e.metaKey && !isTextInput) {
         e.preventDefault();
-        if (!e.repeat) togglePlayPause();
+        if (!e.repeat) callbacksRef.current.togglePlayPause();
       } else if (e.key === 'F11') {
         e.preventDefault();
         if (document.fullscreenElement) {
@@ -497,9 +529,9 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [togglePlayPause]);
+  }, []);
 
-  // Import Audio + .LRC/.ELRC files
+  // Import Audio + .LRC/.ELRC files (batched parallel parsing for fast folder imports)
   const handleImportedFiles = useCallback(
     async (fileList: FileList | File[]) => {
       const files = Array.from(fileList);
@@ -519,12 +551,16 @@ export function App() {
       }
 
       const newlyParsed: Track[] = [];
-      for (let i = 0; i < audioFiles.length; i++) {
-        try {
-          const tr = await parseAudioFileToTrack(audioFiles[i], i);
-          newlyParsed.push(tr);
-        } catch {
-          // skip unreadable file
+      const BATCH_SIZE = 6;
+      for (let start = 0; start < audioFiles.length; start += BATCH_SIZE) {
+        const batch = audioFiles.slice(start, start + BATCH_SIZE);
+        const results = await Promise.all(
+          batch.map((f, offset) =>
+            parseAudioFileToTrack(f, start + offset).catch(() => null),
+          ),
+        );
+        for (const tr of results) {
+          if (tr) newlyParsed.push(tr);
         }
       }
 
@@ -567,7 +603,19 @@ export function App() {
         setActiveTrackId(first.id);
         setDurationMs(first.durationMs);
         setPosMs(0);
-        engineRef.current?.loadAndPlay(first.audioUrl, true).catch(() => {});
+        engineRef.current
+          ?.loadAndPlay(first.audioUrl, true)
+          .then((dur) => {
+            if (dur > 0) {
+              setDurationMs(dur);
+              if (Math.abs((first.durationMs || 0) - dur) > 500) {
+                setAllTracks((prev) =>
+                  prev.map((item) => (item.id === first.id ? { ...item, durationMs: dur } : item)),
+                );
+              }
+            }
+          })
+          .catch(() => {});
         showToast(`Loaded ${newlyParsed.length} track${newlyParsed.length > 1 ? 's' : ''}${matchedLyrics ? ` + ${matchedLyrics} lyrics` : ''}`);
       } else if (matchedLyrics > 0) {
         showToast(`Matched ${matchedLyrics} lyric file${matchedLyrics > 1 ? 's' : ''} to library`);
@@ -612,8 +660,14 @@ export function App() {
   };
 
   const clearLibrary = () => {
-    engineRef.current?.pause();
+    engineRef.current?.clearCache();
+    for (const tr of allTracks) {
+      if (tr.audioUrl?.startsWith('blob:')) URL.revokeObjectURL(tr.audioUrl);
+      if (tr.coverUrl?.startsWith('blob:')) URL.revokeObjectURL(tr.coverUrl);
+    }
+    collageCacheRef.current.clear();
     setAllTracks([]);
+    setAlbumCollages({});
     setActiveAlbumFilter('');
     setActiveTrackId(null);
     setDurationMs(0);
@@ -725,12 +779,10 @@ export function App() {
             <div className="brand-badge">
               <MarioStarIcon color={accent1} size={28} />
             </div>
-            {!sidebarCollapsed && (
-              <div className="brand-text-wrap">
-                <span className="brand-title">NANOTUNE</span>
-                <span className="brand-sub">MUSIC PLAYER</span>
-              </div>
-            )}
+            <div className="brand-text-wrap">
+              <span className="brand-title">NANOTUNE</span>
+              <span className="brand-sub">MUSIC PLAYER</span>
+            </div>
           </div>
 
           {navItems.map((item) => {
@@ -876,6 +928,9 @@ export function App() {
                         Drag &amp; drop local audio or lyric files anywhere into this window, or use the
                         buttons below. Supports .FLAC, .MP3, .WAV, .M4A, .OGG, .OPUS, .LRC, and .ELRC.
                       </p>
+                      <span className="empty-shortcuts-hint">
+                        Shortcuts: Space (Play/Pause) • F11 (Fullscreen) • Esc (Clear Search)
+                      </span>
                       <div className="empty-library-actions">
                         <button
                           type="button"
@@ -915,7 +970,6 @@ export function App() {
                       <div
                         key={tr.id}
                         className={`track-row ${isCurrent ? 'is-current' : ''}`}
-                        onDoubleClick={() => loadAndPlayIndex(origIndex, true)}
                         onClick={() => loadAndPlayIndex(origIndex, true)}
                       >
                         <div className="track-num">{isCurrent ? '▶' : numLabel}</div>
@@ -962,26 +1016,70 @@ export function App() {
                 </div>
               </div>
 
-              <div className="albums-grid">
-                {displayedAlbums.map((alb) => (
-                  <div
-                    key={alb.albumKey}
-                    className="album-card"
-                    onClick={() => {
-                      setActiveAlbumFilter(alb.album);
-                      setActivePage('tracks');
-                    }}
-                  >
-                    <div className="album-card-cover">
-                      <img src={alb.coverUrl} alt={alb.album} />
-                    </div>
-                    <div className="album-card-title">{alb.album}</div>
-                    <div className="album-card-sub">
-                      {alb.artist} • {alb.count} track{alb.count !== 1 ? 's' : ''}
+              {displayedAlbums.length === 0 ? (
+                albumsMap.length === 0 ? (
+                  <div className="track-list-card">
+                    <div className="empty-library-state">
+                      <MarioStarIcon color={accent1} size={46} />
+                      <h3>No Albums Yet</h3>
+                      <p>
+                        Add local music files or a folder to automatically group tracks and generate
+                        adaptive album cover collages. Supports .FLAC, .MP3, .WAV, .M4A, .OGG, .OPUS,
+                        .LRC, and .ELRC.
+                      </p>
+                      <span className="empty-shortcuts-hint">
+                        Shortcuts: Space (Play/Pause) • F11 (Fullscreen) • Esc (Clear Search) • Click
+                        Cover (Lyrics)
+                      </span>
+                      <div className="empty-library-actions">
+                        <button
+                          type="button"
+                          className="primary-btn"
+                          onClick={() => fileInputRef.current?.click()}
+                        >
+                          <VectorIcon name="upload" color={darkOnBtn} size={15} />
+                          <span>+ Add Audio / .LRC Files</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary-btn"
+                          onClick={() => folderInputRef.current?.click()}
+                        >
+                          <span>+ Add Music Folder</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
-                ))}
-              </div>
+                ) : (
+                  <div className="track-list-card">
+                    <div className="empty-library-state">
+                      <h3>No Matching Albums</h3>
+                      <p>No albums match your search.</p>
+                    </div>
+                  </div>
+                )
+              ) : (
+                <div className="albums-grid">
+                  {displayedAlbums.map((alb) => (
+                    <div
+                      key={alb.albumKey}
+                      className="album-card"
+                      onClick={() => {
+                        setActiveAlbumFilter(alb.album);
+                        setActivePage('tracks');
+                      }}
+                    >
+                      <div className="album-card-cover">
+                        <img src={alb.coverUrl} alt={alb.album} />
+                      </div>
+                      <div className="album-card-title">{alb.album}</div>
+                      <div className="album-card-sub">
+                        {alb.artist} • {alb.count} track{alb.count !== 1 ? 's' : ''}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -1092,24 +1190,28 @@ export function App() {
 
                 <div className="settings-slider-row">
                   <label>Background Blur Intensity:</label>
-                  <input
-                    type="range"
+                  <NtSlider
                     min={10}
                     max={66}
                     value={settings.blurRadius}
-                    onChange={(e) => setSettings((s) => ({ ...s, blurRadius: Number(e.target.value) }))}
+                    defaultValue={20}
+                    wheelStep={2}
+                    title="Scroll wheel to adjust • Double-click to reset to 20px"
+                    onChange={(v) => setSettings((s) => ({ ...s, blurRadius: v }))}
                   />
                   <span className="settings-slider-val">{settings.blurRadius}px</span>
                 </div>
 
                 <div className="settings-slider-row">
                   <label>Lyrics Font Size:</label>
-                  <input
-                    type="range"
+                  <NtSlider
                     min={14}
                     max={28}
                     value={settings.lyricFontSize}
-                    onChange={(e) => setSettings((s) => ({ ...s, lyricFontSize: Number(e.target.value) }))}
+                    defaultValue={28}
+                    wheelStep={1}
+                    title="Scroll wheel to adjust • Double-click to reset to 28px"
+                    onChange={(v) => setSettings((s) => ({ ...s, lyricFontSize: v }))}
                   />
                   <span className="settings-slider-val">{settings.lyricFontSize}px</span>
                 </div>
@@ -1159,6 +1261,18 @@ export function App() {
                   <br />• <strong>Audio FX Rack:</strong> Speed (0.60x–1.40x), Pitch (±6 st granular), Warm 155 Hz Sub-Bass Boost, Hall Reverb Convolver, 1400 Hz Lo-Fi Muffle
                   <br />• <strong>Lyrics Engine:</strong> High-FPS Word-by-Word .ELRC + .LRC + Embedded FLAC / ID3 / MP4 Lyrics + Live Sync Editor
                   <br />• <strong>Desktop Features Omitted in Browser:</strong> Windows Registry file associations, Windows SMTC native COM overlay, DirectX 10.1 / OpenGL 2.1 GPU probe, and system tray icon
+                </div>
+
+                <div className="about-actions">
+                  <a
+                    href="https://github.com/mirakwgnr/NanoTune/releases/download/setup/NanoTune.Setup.exe"
+                    download="NanoTune.Setup.exe"
+                    rel="noopener noreferrer"
+                    className="primary-btn about-download-btn"
+                  >
+                    <VectorIcon name="download" color={darkOnBtn} size={16} />
+                    <span>Download NanoTune</span>
+                  </a>
                 </div>
               </div>
             </div>
