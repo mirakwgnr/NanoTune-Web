@@ -1,5 +1,7 @@
 # NanoTune Web
-nanotune.ai.studio (NanoTune)
-nanotune-toolbox.ai.studio (NanoTune Toolbox)
-github.com/mirakwgnr/nanotune (NanoTune PC Version)
-github.com/mirakwgnr/nanotune-toolbox (Toolbox PC Version)
+## NanoTune Ecosystem & Links
+
+* **Web App:** [NanoTune Web](https://ai.studio)
+* **Web Toolbox:** [NanoTune Toolbox](https://ai.studio)
+* **Desktop Player:** [NanoTune PC Version](https://github.com)
+* **Desktop Toolbox:** [Toolbox PC Version](https://github.com)
